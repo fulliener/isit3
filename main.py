@@ -1,19 +1,26 @@
 """
 ИСИТ — Практика №3
 Задача: Классификация изображений — Кот или Собака?
-Метод: Zero-shot image classification через HuggingFace Inference API
-Провайдер 1: openai/clip-vit-base-patch32  (CLIP Base,  150M параметров)
-Провайдер 2: openai/clip-vit-large-patch14 (CLIP Large, 400M параметров)
-Автор: студент гр. 1
+Метод: Классификация изображений (ImageNet-1k -> cat/dog) локально через ONNX Runtime
+Провайдер 1: Xenova/resnet-50         (ResNet-50, 25M параметров, CNN)
+Провайдер 2: Xenova/vit-base-patch16-224 (ViT-Base,  86M параметров, Transformer)
+Акперов Руслан Горхмазович БСМО-11-26
 
 Запуск:
-  pip install requests Pillow datasets
-  python main.py        (токен HuggingFace введёте при запросе)
+  pip install requests Pillow numpy onnxruntime
+  python main.py
 """
 
-import os, csv, time, base64, random, requests
+import os, csv, json, time, random, requests
 from io import BytesIO
 from pathlib import Path
+
+try:
+    import numpy as np
+    import onnxruntime as ort
+    ONNX_OK = True
+except ImportError:
+    ONNX_OK = False
 
 try:
     from PIL import Image
@@ -25,21 +32,33 @@ except ImportError:
 # КОНФИГУРАЦИЯ
 # ══════════════════════════════════════════════════════════════════════════════
 
-HF_TOKEN = os.environ.get("HF_TOKEN", "")
-
-MODEL_1 = {"id": "openai/clip-vit-base-patch32",
-            "name": "CLIP ViT-B/32",
-            "desc": "CLIP Base  (OpenAI) — 150M параметров, быстрый"}
-MODEL_2 = {"id": "openai/clip-vit-large-patch14",
-            "name": "CLIP ViT-L/14",
-            "desc": "CLIP Large (OpenAI) — 400M параметров, точнее"}
-
-CANDIDATE_LABELS = ["a photo of a cat", "a photo of a dog"]
-LABEL_MAP        = {"a photo of a cat": "cat", "a photo of a dog": "dog"}
-
 BASE_DIR   = Path(__file__).parent
 IMG_DIR    = BASE_DIR / "images";   IMG_DIR.mkdir(exist_ok=True)
 RES_DIR    = BASE_DIR / "results";  RES_DIR.mkdir(exist_ok=True)
+MODELS_DIR = BASE_DIR / "models";   MODELS_DIR.mkdir(exist_ok=True)
+
+MODEL_1 = {
+    "id": "Xenova/resnet-50",
+    "name": "ResNet-50",
+    "desc": "ResNet-50 (Microsoft) — 25M параметров, свёрточная (CNN)",
+    "crop_pct": 0.875,
+    "resample": "bicubic",
+    "mean": [0.485, 0.456, 0.406],
+    "std":  [0.229, 0.224, 0.225],
+}
+MODEL_2 = {
+    "id": "Xenova/vit-base-patch16-224",
+    "name": "ViT-Base/16",
+    "desc": "ViT Base (Google) — 86M параметров, трансформер",
+    "crop_pct": None,
+    "resample": "bilinear",
+    "mean": [0.5, 0.5, 0.5],
+    "std":  [0.5, 0.5, 0.5],
+}
+
+# Границы классов ImageNet-1k: 151..268 — породы собак, 281..285 — домашние кошки
+IMAGENET_DOG_IDS = range(151, 269)
+IMAGENET_CAT_IDS = range(281, 286)
 
 # ── Нетривиальные случаи — источники ─────────────────────────────────────────
 #   dog.ceo    : бесплатный API без ключа, конкретные породы
@@ -71,24 +90,77 @@ HARD_CASES = [
 ]
 
 # ══════════════════════════════════════════════════════════════════════════════
-# 1. ЗАГРУЗКА ПРОСТЫХ СЛУЧАЕВ (HuggingFace datasets)
+# 1. ЗАГРУЗКА ПРОСТЫХ СЛУЧАЕВ (HuggingFace Datasets Server / datasets)
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _load_simple_from_server(n_per_class: int) -> list:
+    """Загружает n_per_class котов и собак через HuggingFace Datasets Server API."""
+    base = "https://datasets-server.huggingface.co/rows?dataset=Bingsu/Cat_and_Dog&config=default&split=train"
+    r_cats = requests.get(f"{base}&offset=0&length=50", timeout=20)
+    r_dogs = requests.get(f"{base}&offset=4000&length=50", timeout=20)
+    if r_cats.status_code != 200 or r_dogs.status_code != 200:
+        raise RuntimeError(f"Datasets Server HTTP {r_cats.status_code}/{r_dogs.status_code}")
+
+    cats = [row["row"] for row in r_cats.json().get("rows", []) if row["row"].get("labels") == 0]
+    dogs = [row["row"] for row in r_dogs.json().get("rows", []) if row["row"].get("labels") == 1]
+
+    random.seed(42)
+    picked = random.sample(cats, min(n_per_class, len(cats))) + \
+             random.sample(dogs, min(n_per_class, len(dogs)))
+
+    items = []
+    for i, row in enumerate(picked, start=1):
+        label = "cat" if row["labels"] == 0 else "dog"
+        path = IMG_DIR / f"img_{i:03d}_{label}_simple.jpg"
+        if not (path.exists() and path.stat().st_size > 2000):
+            img_url = row["image"]["src"]
+            raw = _fetch_bytes(img_url)
+            if not raw:
+                continue
+            path.write_bytes(raw)
+        items.append({
+            "id": i, "true_label": label, "difficulty": "simple",
+            "note": f"Простой #{i} ({label})",
+            "path": path,
+        })
+    return items
+
+
 def load_simple_cases(n_per_class: int = 10) -> list:
-    """Загружает n_per_class котов и собак из стандартного HF-датасета."""
+    """Загружает n_per_class котов и собак (кэш -> Datasets Server -> datasets)."""
+    expected = [(i, "cat" if i <= n_per_class else "dog") for i in range(1, 2 * n_per_class + 1)]
+    cached = []
+    for i, label in expected:
+        p = IMG_DIR / f"img_{i:03d}_{label}_simple.jpg"
+        if p.exists() and p.stat().st_size > 2000:
+            cached.append({
+                "id": i, "true_label": label, "difficulty": "simple",
+                "note": f"Простой #{i} ({label})",
+                "path": p,
+            })
+    if len(cached) == len(expected):
+        print(f"  ✓ Все {len(cached)} простых изображений загружены из кэша")
+        return cached
+
+    print("  Датасет: Bingsu/Cat_and_Dog (HuggingFace Datasets Server)...")
+    try:
+        items = _load_simple_from_server(n_per_class)
+        if items:
+            return items
+    except Exception as e:
+        print(f"  ⚠ Datasets Server недоступен ({e}), пробую библиотеку datasets...")
+
     try:
         from datasets import load_dataset
     except ImportError:
         print("  ⚠ Нет библиотеки datasets. Запустите: pip install datasets")
-        return []
+        return cached
 
-    print("  Датасет: Bingsu/Cat_and_Dog (HuggingFace Hub)...")
-    print("  Первый запуск ~1–2 мин, потом из кэша.")
     try:
         ds = load_dataset("Bingsu/Cat_and_Dog", split="train")
     except Exception as e:
         print(f"  ⚠ Ошибка загрузки датасета: {e}")
-        return []
+        return cached
 
     cats = [x for x in ds if x["labels"] == 0]
     dogs = [x for x in ds if x["labels"] == 1]
@@ -109,6 +181,8 @@ def load_simple_cases(n_per_class: int = 10) -> list:
 
 def save_pil_to_disk(item: dict):
     """Сохраняет PIL-изображение датасета в images/."""
+    if "path" in item:
+        return
     p = IMG_DIR / f"img_{item['id']:03d}_{item['true_label']}_simple.jpg"
     if not p.exists():
         bts = pil_to_bytes(item["pil_image"])
@@ -211,50 +285,101 @@ def item_to_bytes(item: dict) -> bytes:
     raise ValueError(f"Нет изображения для id={item['id']}")
 
 # ══════════════════════════════════════════════════════════════════════════════
-# 4. HuggingFace INFERENCE API
+# 4. ЛОКАЛЬНЫЙ ИНФЕРЕНС МОДЕЛЕЙ (ONNX Runtime)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def hf_zero_shot(img_bytes: bytes, model_id: str,
-                 labels: list, token: str, retries: int = 3) -> list | None:
-    """POST https://api-inference.huggingface.co/models/{model_id}"""
-    url     = f"https://api-inference.huggingface.co/models/{model_id}"
-    headers = {"Authorization": f"Bearer {token}"}
-    payload = {
-        "inputs":     base64.b64encode(img_bytes).decode(),
-        "parameters": {"candidate_labels": labels},
-    }
-    for attempt in range(retries):
-        try:
-            r = requests.post(url, headers=headers, json=payload, timeout=60)
-            if r.status_code == 503:
-                wait = r.json().get("estimated_time", 20)
-                print(f"      ⏳ Модель прогревается ({min(wait,30):.0f}с)...")
-                time.sleep(min(wait, 30)); continue
-            if r.status_code == 429:
-                print("      ⚡ Rate limit, ждём 60с..."); time.sleep(60); continue
-            if r.status_code == 200:
-                res = r.json()
-                if isinstance(res, list):
-                    return res[0] if isinstance(res[0], list) else res
-            print(f"      ⚠ HTTP {r.status_code}: {r.text[:150]}")
-        except Exception as e:
-            print(f"      ⚠ {e}")
-        if attempt < retries - 1:
-            time.sleep(3 * (attempt + 1))
-    return None
+def _download_file(url: str, dest: Path, label: str):
+    """Скачивает файл потоком во временный файл и переименовывает по завершении."""
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    print(f"  ↓ Скачивание {label}...")
+    with requests.get(url, stream=True, timeout=120) as r:
+        r.raise_for_status()
+        total = int(r.headers.get("content-length", 0))
+        got = 0
+        with open(tmp, "wb") as f:
+            for chunk in r.iter_content(chunk_size=65536):
+                if chunk:
+                    f.write(chunk)
+                    got += len(chunk)
+        print(f"    ✓ готово ({got // (1024*1024)} MB)" if total >= 1024*1024 else f"    ✓ готово")
+    tmp.replace(dest)
 
 
-def parse_pred(result: list | None) -> tuple[str | None, float]:
+def ensure_onnx_model(model_id: str) -> tuple[Path, Path]:
+    """Скачивает и кэширует config.json и onnx/model_quantized.onnx модели с HF Hub."""
+    mdir = MODELS_DIR / model_id.replace("/", "__")
+    mdir.mkdir(parents=True, exist_ok=True)
+    cfg_path  = mdir / "config.json"
+    onnx_path = mdir / "model_quantized.onnx"
+
+    if not cfg_path.exists() or cfg_path.stat().st_size < 100:
+        _download_file(f"https://huggingface.co/{model_id}/resolve/main/config.json",
+                       cfg_path, f"{model_id}/config.json")
+    if not onnx_path.exists() or onnx_path.stat().st_size < 100000:
+        _download_file(f"https://huggingface.co/{model_id}/resolve/main/onnx/model_quantized.onnx",
+                       onnx_path, f"{model_id}/model_quantized.onnx")
+    return cfg_path, onnx_path
+
+
+def load_id2label(cfg_path: Path) -> tuple[dict[str, str], set[str], set[str]]:
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    id2l = cfg.get("id2label", {})
+    cats = {id2l[str(i)] for i in IMAGENET_CAT_IDS if str(i) in id2l}
+    dogs = {id2l[str(i)] for i in IMAGENET_DOG_IDS if str(i) in id2l}
+    return id2l, cats, dogs
+
+
+def preprocess_image(img_bytes: bytes, model: dict) -> "np.ndarray":
+    img = Image.open(BytesIO(img_bytes)).convert("RGB")
+    resample = Image.BICUBIC if model["resample"] == "bicubic" else Image.BILINEAR
+    if model["crop_pct"]:
+        target_short = int(round(224 / model["crop_pct"]))
+        w, h = img.size
+        if w <= h:
+            nw, nh = target_short, int(round(h * target_short / w))
+        else:
+            nw, nh = int(round(w * target_short / h)), target_short
+        img = img.resize((nw, nh), resample)
+        left = (nw - 224) // 2
+        top  = (nh - 224) // 2
+        img = img.crop((left, top, left + 224, top + 224))
+    else:
+        img = img.resize((224, 224), resample)
+
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    mean = np.array(model["mean"], dtype=np.float32)
+    std  = np.array(model["std"],  dtype=np.float32)
+    arr = (arr - mean) / std
+    arr = np.transpose(arr, (2, 0, 1))
+    return np.expand_dims(arr, axis=0)
+
+
+def onnx_classify(session: "ort.InferenceSession", input_name: str,
+                  id2label: dict[str, str], img_bytes: bytes,
+                  model: dict, top_k: int = 5) -> list[dict]:
+    x = preprocess_image(img_bytes, model)
+    logits = session.run(None, {input_name: x})[0][0]
+    logits = logits - np.max(logits)
+    probs = np.exp(logits) / np.sum(np.exp(logits))
+    top_idx = np.argsort(probs)[::-1][:top_k]
+    return [{"label": id2label[str(int(idx))], "score": float(probs[idx])} for idx in top_idx]
+
+
+def parse_pred(result: list | None, cat_labels: set[str],
+               dog_labels: set[str]) -> tuple[str | None, float, str]:
     if not result:
-        return None, 0.0
+        return None, 0.0, ""
     top = max(result, key=lambda x: x.get("score", 0))
-    raw, score = top.get("label", ""), top.get("score", 0.0)
-    if raw in LABEL_MAP:
-        return LABEL_MAP[raw], score
-    for k, v in LABEL_MAP.items():
-        if v in raw.lower():
-            return v, score
-    return None, score
+    top_label = top.get("label", "")
+
+    cat_score = sum(x.get("score", 0.0) for x in result if x.get("label") in cat_labels)
+    dog_score = sum(x.get("score", 0.0) for x in result if x.get("label") in dog_labels)
+
+    if cat_score == 0.0 and dog_score == 0.0:
+        return None, 0.0, top_label
+    if cat_score >= dog_score:
+        return "cat", cat_score, top_label
+    return "dog", dog_score, top_label
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 5. МЕТРИКИ
@@ -281,9 +406,14 @@ def metrics(results: list, pos: str = "cat") -> dict:
 # 6. ЗАПУСК КЛАССИФИКАЦИИ
 # ══════════════════════════════════════════════════════════════════════════════
 
-def classify_all(model: dict, items: list, token: str) -> list:
+def classify_all(model: dict, items: list) -> list:
     print(f"\n  ── {model['name']} ({model['desc']}) ──")
     print("  " + "-" * 60)
+    cfg_path, onnx_path = ensure_onnx_model(model["id"])
+    id2label, cat_labels, dog_labels = load_id2label(cfg_path)
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    input_name = session.get_inputs()[0].name
+
     results = []
     for i, item in enumerate(items):
         try:
@@ -292,19 +422,19 @@ def classify_all(model: dict, items: list, token: str) -> list:
             print(f"  [{'!':>3}] {item['note'][:35]:<35} ПРОПУСК: {e}")
             continue
 
-        res  = hf_zero_shot(bts, model["id"], CANDIDATE_LABELS, token)
-        pred, conf = parse_pred(res)
+        res = onnx_classify(session, input_name, id2label, bts, model)
+        pred, conf, raw_lbl = parse_pred(res, cat_labels, dog_labels)
         ok   = pred == item["true_label"]
         icon = "✓" if ok else ("?" if pred is None else "✗")
         tag  = "[!]" if item["difficulty"] == "hard" else "   "
+        raw_short = f" [{raw_lbl.split(',')[0]}]" if raw_lbl else ""
 
         print(f"  {icon} {tag} [{i+1:2d}] {item['note'][:35]:<35} "
-              f"истина={item['true_label']:<3}  предск={str(pred):<3}  ({conf:.1%})")
+              f"истина={item['true_label']:<3}  предск={str(pred):<4} ({conf:.1%}){raw_short}")
 
         results.append({"id": item["id"], "note": item["note"],
                         "difficulty": item["difficulty"], "true": item["true_label"],
                         "pred": pred, "confidence": conf, "correct": ok})
-        time.sleep(1.0)
     return results
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -371,31 +501,26 @@ def save_csv(r1, r2, m1, m2, path):
 # ══════════════════════════════════════════════════════════════════════════════
 
 def main():
-    # Токен
-    token = HF_TOKEN
-    if not token:
-        print("=" * 65)
-        print("  Нужен бесплатный токен HuggingFace!")
-        print("  hf.co → Settings → Access Tokens → New Token (Read)")
-        print("=" * 65)
-        token = input("  Токен hf_...: ").strip()
-        if not token:
-            print("❌ Токен не введён."); return
+    if not ONNX_OK or not PIL_OK:
+        print("❌ Необходимы библиотеки: pip install requests Pillow numpy onnxruntime")
+        return
 
     print("\n" + "=" * 65)
-    print("  ИСИТ | Практика №3 | 🐱 Кот vs 🐶 Собака")
+    print("  ИСИТ | Практика №3 | 🐱 Кот vs 🐶 Собака (ONNX локально)")
     print("=" * 65)
-    print(f"  Провайдер 1: {MODEL_1['desc']}")
-    print(f"  Провайдер 2: {MODEL_2['desc']}")
+    print(f"  Модель 1: {MODEL_1['desc']}")
+    print(f"  Модель 2: {MODEL_2['desc']}")
 
     # ── Шаг 1: Простые случаи ────────────────────────────────────────────────
     print(f"\n{'─'*65}")
-    print("  [1/4] Простые случаи — HuggingFace datasets (cats_vs_dogs)")
+    print("  [1/4] Простые случаи — HuggingFace (Bingsu/Cat_and_Dog)")
     print(f"{'─'*65}")
     simple = load_simple_cases(n_per_class=10)
     for item in simple:
         save_pil_to_disk(item)
-    print(f"  Загружено: {len(simple)} (10 котов + 10 собак)")
+    n_sc = sum(1 for x in simple if x["true_label"] == "cat")
+    n_sd = sum(1 for x in simple if x["true_label"] == "dog")
+    print(f"  Загружено: {len(simple)} ({n_sc} котов + {n_sd} собак)")
 
     # ── Шаг 2: Нетривиальные случаи ─────────────────────────────────────────
     print(f"\n{'─'*65}")
@@ -412,18 +537,18 @@ def main():
           f"простых={len(simple)}, нетривиальных={len(hard)})")
 
     if len(all_items) < 5:
-        print("❌ Слишком мало изображений. Проверьте pip install datasets"); return
+        print("❌ Слишком мало изображений. Проверьте подключение к интернету."); return
 
     # ── Шаг 3: Классификация ────────────────────────────────────────────────
     print(f"\n{'─'*65}")
     print(f"  [3/4] Классификация — {MODEL_1['name']}")
     print(f"{'─'*65}")
-    res1 = classify_all(MODEL_1, all_items, token)
+    res1 = classify_all(MODEL_1, all_items)
 
     print(f"\n{'─'*65}")
     print(f"  [3/4] Классификация — {MODEL_2['name']}")
     print(f"{'─'*65}")
-    res2 = classify_all(MODEL_2, all_items, token)
+    res2 = classify_all(MODEL_2, all_items)
 
     # ── Шаг 4: Метрики ──────────────────────────────────────────────────────
     print(f"\n{'─'*65}")
